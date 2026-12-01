@@ -1,5 +1,11 @@
 package com.zerocam.mobile
 
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.DecodeHintType
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeReader
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +27,7 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.ECParameterSpec
 import java.security.spec.ECPrivateKeySpec
+import java.util.EnumMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -342,5 +349,164 @@ class WireProtocolTest {
             assertEquals(5004, found.port)
             assertEquals(pubPinnedHex, found.publicKeyHex)
         }
+    }
+
+    @Test
+    fun parseQrPairingPayload_validatesSanitizesAndDerivesFingerprint() {
+        val kp = WireCrypto.generateP256KeyPair()
+        val pubSec1 = WireCrypto.encodeSec1PublicKey(kp.public as ECPublicKey)
+        val pubHex = WireCrypto.bytesToHexUpper(pubSec1)
+        val expectedFp = WireCrypto.computeFingerprintHex(pubSec1)
+
+        val raw = "ZCAM2|IP=192.168.1.42|P=5000|PIN=482910|PUB=$pubHex|N=DESKTOP-PRO"
+        val parsed = WireProtocol.parseQrPairingPayload(raw)
+        assertNotNull(parsed)
+        assertEquals(
+            QrPairingPayload(
+                ip = "192.168.1.42",
+                port = 5000,
+                pin = "482910",
+                fingerprintHex = expectedFp,
+                publicKeyHex = pubHex,
+                name = "DESKTOP-PRO"
+            ),
+            parsed
+        )
+
+        // Normaliza hex minúsculas en PUB y sanitiza nombre (trim, recorte a 32 ASCII imprimibles).
+        val longName = "  MI-PC-DE-PRUEBA-0123456789-ABCDEFGHIJK\u0007\u00E9  "
+        val rawSanitized = "ZCAM2|IP=10.0.0.15|P=5010|PIN=000123|PUB=${pubHex.lowercase()}|N=$longName"
+        val parsedSanitized = WireProtocol.parseQrPairingPayload(rawSanitized)
+        assertNotNull(parsedSanitized)
+        assertEquals(pubHex, parsedSanitized!!.publicKeyHex)
+        assertEquals(expectedFp, parsedSanitized.fingerprintHex)
+        assertEquals("MI-PC-DE-PRUEBA-0123456789-ABCDE", parsedSanitized.name)
+        assertEquals(32, parsedSanitized.name.length)
+
+        // Sin nombre válido recurre a la IP.
+        val rawNoName = "ZCAM2|IP=172.16.8.9|P=65535|PIN=999999|PUB=$pubHex|N=   \u0001\u0002  "
+        val parsedNoName = WireProtocol.parseQrPairingPayload(rawNoName)
+        assertNotNull(parsedNoName)
+        assertEquals("172.16.8.9", parsedNoName!!.name)
+    }
+
+    @Test
+    fun parseQrPairingPayload_rejectsInvalidPrefixIpPortPinAndOffCurvePub() {
+        val kp = WireCrypto.generateP256KeyPair()
+        val pubSec1 = WireCrypto.encodeSec1PublicKey(kp.public as ECPublicKey)
+        val pubHex = WireCrypto.bytesToHexUpper(pubSec1)
+
+        fun makeRaw(
+            prefix: String = "ZCAM2",
+            ip: String = "192.168.1.42",
+            port: String = "5000",
+            pin: String = "482910",
+            pub: String = pubHex,
+            name: String = "PC-TEST"
+        ) = "$prefix|IP=$ip|P=$port|PIN=$pin|PUB=$pub|N=$name"
+
+        // Prefijo y estructura
+        assertNull(WireProtocol.parseQrPairingPayload(""))
+        assertNull(WireProtocol.parseQrPairingPayload("https://example.com"))
+        assertNull(WireProtocol.parseQrPairingPayload(makeRaw(prefix = "ZCAM1")))
+        assertNull(WireProtocol.parseQrPairingPayload("ZCAM2|IP=192.168.1.42|BROKEN|P=5000|PIN=482910|PUB=$pubHex"))
+        assertNull(WireProtocol.parseQrPairingPayload("ZCAM2|IP=192.168.1.42|IP=192.168.1.43|P=5000|PIN=482910|PUB=$pubHex"))
+
+        // IPv4 inválidas o prohibidas (loopback, 0.*, link-local, multicast, broadcast, malformadas)
+        val badIps = listOf(
+            "127.0.0.1", "127.1.2.3",
+            "0.0.0.0", "0.1.2.3",
+            "169.254.10.20",
+            "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+            "192.168.1.256", "192.168.01.42", "192.168.1", "pc.local", ""
+        )
+        for (badIp in badIps) {
+            assertNull("Debió rechazar IP $badIp", WireProtocol.parseQrPairingPayload(makeRaw(ip = badIp)))
+        }
+
+        // Puertos inválidos
+        for (badPort in listOf("0", "65536", "-1", "5000a", "")) {
+            assertNull("Debió rechazar puerto $badPort", WireProtocol.parseQrPairingPayload(makeRaw(port = badPort)))
+        }
+
+        // PIN inválido
+        for (badPin in listOf("12345", "1234567", "12345A", " 12345", "")) {
+            assertNull("Debió rechazar PIN $badPin", WireProtocol.parseQrPairingPayload(makeRaw(pin = badPin)))
+        }
+
+        // PUB inválido: longitud incorrecta, prefijo distinto de 04, caracteres no hex, punto cero y punto fuera de curva P-256
+        assertNull(WireProtocol.parseQrPairingPayload(makeRaw(pub = pubHex.dropLast(2))))
+        assertNull(WireProtocol.parseQrPairingPayload(makeRaw(pub = "02" + pubHex.substring(2))))
+        assertNull(WireProtocol.parseQrPairingPayload(makeRaw(pub = "G" + pubHex.substring(1))))
+        assertNull(WireProtocol.parseQrPairingPayload(makeRaw(pub = "04" + "00".repeat(64))))
+
+        val offCurveBytes = pubSec1.copyOf().also { it[64] = (it[64].toInt() xor 0x01).toByte() }
+        val offCurveHex = WireCrypto.bytesToHexUpper(offCurveBytes)
+        assertNull("Debió rechazar punto fuera de curva P-256", WireProtocol.parseQrPairingPayload(makeRaw(pub = offCurveHex)))
+    }
+
+    @Test
+    fun zxingQrCodeReader_decodesRealZcam2MatrixFromYPlane() {
+        val kp = WireCrypto.generateP256KeyPair()
+        val pubSec1 = WireCrypto.encodeSec1PublicKey(kp.public as ECPublicKey)
+        val pubHex = WireCrypto.bytesToHexUpper(pubSec1)
+        val expectedFp = WireCrypto.computeFingerprintHex(pubSec1)
+        val payloadStr = "ZCAM2|IP=192.168.1.77|P=5000|PIN=739204|PUB=$pubHex|N=WORKSTATION-7"
+
+        val encHints = EnumMap<EncodeHintType, Any>(EncodeHintType::class.java).apply {
+            put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M)
+            put(EncodeHintType.CHARACTER_SET, "UTF-8")
+            put(EncodeHintType.MARGIN, 4)
+        }
+        val bitMatrix = QRCodeWriter().encode(payloadStr, BarcodeFormat.QR_CODE, 0, 0, encHints)
+
+        // Renderiza la matriz binaria en un fotograma Y-plane simulado de 640x480 (normal e invertido).
+        val frameW = 640
+        val frameH = 480
+        val scale = 4
+        val qrPxW = bitMatrix.width * scale
+        val qrPxH = bitMatrix.height * scale
+        val offsetX = (frameW - qrPxW) / 2
+        val offsetY = (frameH - qrPxH) / 2
+
+        val yPlane = ByteArray(frameW * frameH) { 0xF0.toByte() }
+        val yPlaneInverted = ByteArray(frameW * frameH) { 0x10.toByte() }
+        for (my in 0 until bitMatrix.height) {
+            for (mx in 0 until bitMatrix.width) {
+                val dark = bitMatrix.get(mx, my)
+                val luma = if (dark) 0x10.toByte() else 0xF0.toByte()
+                val invLuma = if (dark) 0xF0.toByte() else 0x10.toByte()
+                for (sy in 0 until scale) {
+                    val py = offsetY + my * scale + sy
+                    val rowStart = py * frameW + offsetX + mx * scale
+                    for (sx in 0 until scale) {
+                        yPlane[rowStart + sx] = luma
+                        yPlaneInverted[rowStart + sx] = invLuma
+                    }
+                }
+            }
+        }
+
+        val reader = QRCodeReader()
+        val decHints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
+            put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
+            put(DecodeHintType.CHARACTER_SET, "UTF-8")
+            put(DecodeHintType.TRY_HARDER, true)
+        }
+
+        val decodedNormal = QrScannerActivity.decodeQrFromYPlane(yPlane, frameW, frameH, reader, decHints)
+        assertEquals(payloadStr, decodedNormal)
+
+        val decodedInverted = QrScannerActivity.decodeQrFromYPlane(yPlaneInverted, frameW, frameH, reader, decHints)
+        assertEquals(payloadStr, decodedInverted)
+
+        val parsed = WireProtocol.parseQrPairingPayload(decodedNormal!!)
+        assertNotNull(parsed)
+        assertEquals("192.168.1.77", parsed!!.ip)
+        assertEquals(5000, parsed.port)
+        assertEquals("739204", parsed.pin)
+        assertEquals(expectedFp, parsed.fingerprintHex)
+        assertEquals(pubHex, parsed.publicKeyHex)
+        assertEquals("WORKSTATION-7", parsed.name)
     }
 }

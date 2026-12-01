@@ -2,6 +2,13 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [1.4.0] - 2026-11-30
+### Añadido
+- **Vinculación Wi-Fi instantánea mediante Código QR (`ZeroCam Wire v2`):**
+  - **Windows Host (`ZeroCam.exe`):** nuevo codificador QR ISO/IEC 18004 puro en C++20 (`windows/shared/QrCode.h/.cpp`, Versiones 1..14, Reed-Solomon GF(256) `0x11D`, BCH formato/versión, 8 máscaras y limpieza segura `SecureZeroMemory`) + diálogo modal oscuro `QrPairingDialog` accesible desde **Ajustes → Red y Seguridad → Mostrar QR Wi-Fi**. Genera el payload firmado con identidad del PC (`ZCAM2|IP=...|P=...|PIN=...|PUB=...|N=...`) sin eliminar ni modificar los controles técnicos existentes (PIN manual, Ver PIN, Huella FP, Reconectar Cable USB ADB).
+  - **Android (`ZeroCam Mobile`, `versionCode=15`):** nuevo escáner oscuro Camera2 + `com.google.zxing:core:3.5.3` puro Java (`QrScannerActivity.kt`, sin Play Services ni librerías nativas) accesible desde **Vincular con QR** en la pantalla principal. Valida estrictamente el contrato `ZCAM2|` (IPv4 unicast, puerto, PIN de 6 dígitos y punto real sobre la curva NIST P-256), deriva localmente la huella `FP = SHA-256(PUB)[0..7]`, fija el equipo confiable, cifra el PIN en `AndroidKeyStore` y conecta automáticamente por Wi-Fi.
+  - **Pruebas automatizadas e interoperabilidad:** ampliadas las suites `zerocam_selftest.cpp` (`76/76 PASS`, incluyendo volcado de matriz QR cruzada) y `WireProtocolTest.kt` (`14/14 PASS`, con validación estricta y decodificación ZXing end-to-end).
+
 ## [1.3.5] - 2026-11-21
 ### Corregido
 - **Instalador sin aviso de reinicio de Windows tras reemplazo en caliente de DLL:**

@@ -20,6 +20,7 @@ enum HoverTarget : int {
     kHoverSwitchPrev,
     kHoverSwitchTray,
     kHoverPinToggle,
+    kHoverBtnQr,
     kHoverBtnUsb
 };
 
@@ -191,9 +192,12 @@ void SettingsDrawer::ComputeRects(int width, int height) {
 
     const float fpH = ui::ScaleDpif(26.0f, dpiScale_);
     rcFpRow_ = Gdiplus::RectF(pad, y, innerW, fpH);
-    y += fpH + ui::ScaleDpif(10.0f, dpiScale_);
+    y += fpH + ui::ScaleDpif(8.0f, dpiScale_);
 
-    const float btnH = ui::ScaleDpif(34.0f, dpiScale_);
+    const float btnH = ui::ScaleDpif(32.0f, dpiScale_);
+    rcBtnQr_ = Gdiplus::RectF(pad, y, innerW, btnH);
+    y += btnH + ui::ScaleDpif(8.0f, dpiScale_);
+
     rcBtnUsb_ = Gdiplus::RectF(pad, y, innerW, btnH);
     yStatus_ = std::min(static_cast<float>(height) - ui::ScaleDpif(20.0f, dpiScale_), rcBtnUsb_.GetBottom() + ui::ScaleDpif(6.0f, dpiScale_));
 }
@@ -299,6 +303,9 @@ void SettingsDrawer::Paint(HDC targetDc) {
     ui::DrawTextUi(g, hostFpDisplay_.empty() ? L"----" : hostFpDisplay_,
                    Gdiplus::RectF(rcFpRow_.X + ui::ScaleDpif(74.0f, dpiScale_), rcFpRow_.Y, rcFpRow_.Width - ui::ScaleDpif(82.0f, dpiScale_), rcFpRow_.Height),
                    L"Consolas", ui::ScaleDpif(11.0f, dpiScale_), true, ui::kTextPrimary, Gdiplus::StringAlignmentFar);
+
+    ui::DrawButton(g, rcBtnQr_, L"Mostrar QR Wi-Fi", ui::ButtonKind::Primary, ui::IconKind::None,
+                   hoverId_ == kHoverBtnQr, false, dpiScale_);
 
     ui::DrawButton(g, rcBtnUsb_, L"Reconectar Cable USB (ADB)", ui::ButtonKind::Secondary, ui::IconKind::None,
                    hoverId_ == kHoverBtnUsb, false, dpiScale_);
@@ -467,6 +474,7 @@ LRESULT SettingsDrawer::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (ui::HitTest(rcSwitchPrev_, x, y)) nextHover = kHoverSwitchPrev;
         else if (ui::HitTest(rcSwitchTray_, x, y)) nextHover = kHoverSwitchTray;
         else if (ui::HitTest(rcPinBadge_, x, y)) nextHover = kHoverPinToggle;
+        else if (ui::HitTest(rcBtnQr_, x, y)) nextHover = kHoverBtnQr;
         else if (ui::HitTest(rcBtnUsb_, x, y)) nextHover = kHoverBtnUsb;
 
         if (nextHover != hoverId_) {
@@ -520,6 +528,14 @@ LRESULT SettingsDrawer::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (ui::HitTest(rcPinBox_, x, y) && editPin_) {
             SetFocus(editPin_);
+        } else if (ui::HitTest(rcBtnQr_, x, y)) {
+            CommitPinEdit(true);
+            if (callbacks_.onShowQrRequested) {
+                std::wstring msg;
+                callbacks_.onShowQrRequested(msg);
+                statusNote_ = msg;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
         } else if (ui::HitTest(rcBtnUsb_, x, y)) {
             if (callbacks_.onReconnectUsb) {
                 std::wstring msg;

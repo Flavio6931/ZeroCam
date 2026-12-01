@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "../shared/QrCode.h"
 #include "../shared/WireCrypto.h"
 #include "../shared/ZeroCamGuids.h"
 #include "../shared/ZeroCamIpc.h"
@@ -46,12 +47,53 @@ bool Expect(bool cond, const char* msg) {
     return true;
 }
 
+// Vuelca un QrCode en formato de texto compacto (PAYLOAD/VERSION/ECC/MASK/SIZE + matriz 0/1) para pruebas cruzadas ZXing.
+bool DumpQrMatrixFile(const std::wstring& outPath, const std::string& payload, const zerocam::QrCode& qr) {
+    if (!qr.IsValid()) return false;
+    std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+    if (!ofs.good()) return false;
+    ofs << "PAYLOAD=" << payload << "\n";
+    ofs << "VERSION=" << qr.Version() << "\n";
+    ofs << "ECC=" << (qr.EccLevel() == zerocam::QrEccLevel::Low ? "L" : "M") << "\n";
+    ofs << "MASK=" << qr.Mask() << "\n";
+    ofs << "SIZE=" << qr.Size() << "\n";
+    for (int y = 0; y < qr.Size(); ++y) {
+        for (int x = 0; x < qr.Size(); ++x) {
+            ofs << (qr.GetModule(x, y) ? '1' : '0');
+        }
+        ofs << "\n";
+    }
+    return ofs.good();
+}
+
 } // namespace
 
 // Ejecutable de autoverificación end-to-end del pipeline Zero-Copy GPU y la fuente COM ZeroCamSource.dll.
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
+
+    // Modo auxiliar rápido: --dump-qr <payload> <out_txt_path>
+    if (argc == 4 && std::wstring(argv[1]) == L"--dump-qr") {
+        const std::wstring wPayload(argv[2]);
+        std::string payload;
+        payload.reserve(wPayload.size());
+        for (wchar_t ch : wPayload) {
+            payload.push_back(static_cast<char>(ch & 0x7Fu));
+        }
+        zerocam::QrCode qr;
+        if (!zerocam::QrCode::EncodeText(payload, zerocam::QrEccLevel::Medium, qr)) {
+            std::fprintf(stderr, "[FAIL] QrCode::EncodeText fallo para --dump-qr\n");
+            return 1;
+        }
+        if (!DumpQrMatrixFile(argv[3], payload, qr)) {
+            std::fprintf(stderr, "[FAIL] No se pudo escribir archivo QR en ruta destino\n");
+            return 1;
+        }
+        std::printf("[PASS] QR volcado (V%d, %dx%d, mask=%d)\n", qr.Version(), qr.Size(), qr.Size(), qr.Mask());
+        return 0;
+    }
+
     if (argc < 2) {
         std::fprintf(stderr, "Uso: zerocam_selftest.exe <ruta_bitstream.h264>\n");
         return 2;
@@ -1614,6 +1656,126 @@ int wmain(int argc, wchar_t** argv) {
             allOk &= Expect(dsMetaOk, "ZeroCamDShowTest expone PIN_CATEGORY_CAPTURE + IAMStreamConfig (NV12 y YUY2)");
             allOk &= Expect(dsYuy2Ok, "ZeroCamDShowTest entrega frames YUY2 desde ipc_ring.bin y limpia fallback al parar");
             allOk &= Expect(dsNv12StandbyOk, "ZeroCamDShowTest entrega NV12 vivo y vuelve a negro BT.709 con SetProducerActive(false)");
+        }
+
+        // 9m. Pruebas deterministas del codificador QR ISO/IEC 18004 (v1.4.0) + helpers de identidad/red + volcado cruzado ZXing.
+        {
+            auto checkFinder = [](const zerocam::QrCode& q, int ox, int oy) -> bool {
+                for (int dy = 0; dy < 7; ++dy) {
+                    for (int dx = 0; dx < 7; ++dx) {
+                        const int dist = std::max(std::abs(dx - 3), std::abs(dy - 3));
+                        const bool expected = (dist != 2);
+                        if (q.GetModule(ox + dx, oy + dy) != expected) return false;
+                    }
+                }
+                return true;
+            };
+            auto checkAlignment = [](const zerocam::QrCode& q, int cx, int cy) -> bool {
+                for (int dy = -2; dy <= 2; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const int dist = std::max(std::abs(dx), std::abs(dy));
+                        const bool expected = (dist != 1);
+                        if (q.GetModule(cx + dx, cy + dy) != expected) return false;
+                    }
+                }
+                return true;
+            };
+
+            // 9m-1. ASCII básico -> Versión 1 (21x21), finders, timing y módulo oscuro.
+            zerocam::QrCode qrBasic;
+            const bool basicEncOk = zerocam::QrCode::EncodeText("HELLO ZEROCAM", zerocam::QrEccLevel::Medium, qrBasic);
+            const bool basicGeomOk = basicEncOk &&
+                                     qrBasic.Version() == 1 &&
+                                     qrBasic.Size() == 21 &&
+                                     qrBasic.SizeWithQuietZone() == 29 &&
+                                     checkFinder(qrBasic, 0, 0) &&
+                                     checkFinder(qrBasic, 14, 0) &&
+                                     checkFinder(qrBasic, 0, 14) &&
+                                     qrBasic.GetModule(8, 21 - 8) &&
+                                     !qrBasic.GetModule(-1, 0) &&
+                                     !qrBasic.GetModule(21, 21);
+            allOk &= Expect(basicGeomOk, "QrCode::EncodeText ASCII basico genera V1 (21x21) con finders, dark module y quiet zone");
+
+            // 9m-2. Payload real ZCAM2|... (~194 chars con clave publica RFC 5903 valida en curva P-256) -> V10 (M) y V9 (L).
+            const std::string crossPayload =
+                "ZCAM2|IP=192.168.100.8|P=5000|PIN=482910|"
+                "PUB=04DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C37725811805271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3|"
+                "N=ZeroCam-PC";
+            zerocam::QrCode qrPairingM;
+            zerocam::QrCode qrPairingL;
+            const bool pairMEnc = zerocam::QrCode::EncodeText(crossPayload, zerocam::QrEccLevel::Medium, qrPairingM);
+            const bool pairLEnc = zerocam::QrCode::EncodeText(crossPayload, zerocam::QrEccLevel::Low, qrPairingL);
+
+            // Verifica versión >= 7 (V10 -> 57x57, alineaciones en {6,28,50}), finders, versión BCH y espejo de versión.
+            bool pairMGeom = pairMEnc &&
+                             qrPairingM.Version() == 10 &&
+                             qrPairingM.Size() == 57 &&
+                             checkFinder(qrPairingM, 0, 0) &&
+                             checkFinder(qrPairingM, 50, 0) &&
+                             checkFinder(qrPairingM, 0, 50) &&
+                             checkAlignment(qrPairingM, 28, 6) &&
+                             checkAlignment(qrPairingM, 6, 28) &&
+                             checkAlignment(qrPairingM, 28, 28) &&
+                             checkAlignment(qrPairingM, 50, 28) &&
+                             checkAlignment(qrPairingM, 28, 50) &&
+                             checkAlignment(qrPairingM, 50, 50) &&
+                             qrPairingM.GetModule(8, 57 - 8);
+            if (pairMGeom) {
+                // Verifica que los bloques de información de versión (V10 = 0x0A4D3) coincidan en ambas esquinas.
+                constexpr uint32_t kV10Bits = 0x0A4D3u;
+                for (int i = 0; i < 18; ++i) {
+                    const bool expBit = (((kV10Bits >> i) & 1u) != 0u);
+                    const int a = 57 - 11 + (i % 3);
+                    const int b = i / 3;
+                    if (qrPairingM.GetModule(b, a) != expBit || qrPairingM.GetModule(a, b) != expBit) {
+                        pairMGeom = false;
+                        break;
+                    }
+                }
+            }
+            const bool pairLGeom = pairLEnc && qrPairingL.Version() == 8 && qrPairingL.Size() == 49 &&
+                                   checkFinder(qrPairingL, 0, 0) && checkAlignment(qrPairingL, 24, 24);
+            allOk &= Expect(pairMGeom && pairLGeom,
+                            "QrCode::EncodeText payload ZCAM2 (188 B) genera V10(M)/V8(L) con alineacion y version BCH(18,6)");
+
+            // 9m-3. Manejo de errores (entrada vacía / sobredimensionada) y limpieza segura Wipe().
+            zerocam::QrCode qrErr;
+            const bool rejectEmpty = !zerocam::QrCode::EncodeText("", zerocam::QrEccLevel::Medium, qrErr);
+            const bool rejectHuge = !zerocam::QrCode::EncodeText(std::string(600u, 'A'), zerocam::QrEccLevel::Medium, qrErr);
+            qrBasic.Wipe();
+            const bool wipedOk = !qrBasic.IsValid() && qrBasic.Size() == 0 && qrBasic.Version() == 0;
+            allOk &= Expect(rejectEmpty && rejectHuge && wipedOk,
+                            "QrCode rechaza entrada vacia/sobredimensionada y Wipe() limpia matriz");
+
+            // 9m-4. Helpers de StreamIngest para QR: HostPublicKeyHex, HostDisplayName y BestLocalIpv4.
+            zerocam::StreamIngest qrIngest;
+            const std::string pubHex = qrIngest.HostPublicKeyHex();
+            const std::string fpHex = qrIngest.HostFingerprintHex();
+            std::vector<uint8_t> pubBytes;
+            const bool pubMatchesFp = pubHex.size() == 130u && pubHex[0] == '0' && pubHex[1] == '4' &&
+                                      zerocam::crypto::HexToBytes(pubHex, pubBytes) && pubBytes.size() == 65u &&
+                                      zerocam::crypto::ComputeFingerprintHex(pubBytes.data()) == fpHex;
+            const std::string hostDisp = zerocam::StreamIngest::HostDisplayName();
+            bool hostNameValid = !hostDisp.empty() && hostDisp.size() <= 32u;
+            for (char c : hostDisp) {
+                const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                                c == '.' || c == '_' || c == ' ' || c == '-';
+                if (!ok) hostNameValid = false;
+            }
+            const std::string localIp = zerocam::StreamIngest::BestLocalIpv4();
+            const bool ipValidOrOffline = localIp.empty() ||
+                                          (localIp.rfind("127.", 0) != 0 && localIp.rfind("169.254.", 0) != 0 && localIp != "0.0.0.0");
+            allOk &= Expect(pubMatchesFp && hostNameValid && ipValidOrOffline,
+                            "StreamIngest expone HostPublicKeyHex (130 hex SEC1), HostDisplayName y BestLocalIpv4 validos");
+
+            // 9m-5. Volcado de matriz QR a %TEMP%\zerocam_qr_cross_test.txt para decodificación cruzada con ZXing Android.
+            const std::wstring qrCrossPath = std::wstring(tempDir) + L"zerocam_qr_cross_test.txt";
+            const bool dumpedOk = DumpQrMatrixFile(qrCrossPath, crossPayload, qrPairingM);
+            allOk &= Expect(dumpedOk, "Volcado de matriz QR cruzada en %TEMP%\\zerocam_qr_cross_test.txt");
+            if (dumpedOk) {
+                std::wprintf(L"[INFO] QR cross-test matrix: %s (V%d, %dx%d, mask=%d)\n",
+                             qrCrossPath.c_str(), qrPairingM.Version(), qrPairingM.Size(), qrPairingM.Size(), qrPairingM.Mask());
+            }
         }
     }
 

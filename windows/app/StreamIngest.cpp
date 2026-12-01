@@ -143,45 +143,84 @@ SOCKET CreateNonInheritableSocket(int type, int protocol) {
     return WSASocketW(AF_INET, type, protocol, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 
-// Consulta la IP LAN/Wi-Fi local sin enviar paquetes externos para mostrarla al usuario.
-std::wstring DetectLocalLanIp() {
+// Valida que una IPv4 en orden de host sea una dirección LAN/Wi-Fi utilizable (no loopback, 0.0.0.0, APIPA ni multicast).
+bool IsUsableLanIpv4HostOrder(uint32_t hostOrder) noexcept {
+    const uint32_t a = (hostOrder >> 24) & 0xFFu;
+    const uint32_t b = (hostOrder >> 16) & 0xFFu;
+    if (a == 0u || a == 127u || a >= 224u) return false;
+    if (a == 169u && b == 254u) return false;
+    return true;
+}
+
+bool IsPrivateRfc1918HostOrder(uint32_t hostOrder) noexcept {
+    const uint32_t a = (hostOrder >> 24) & 0xFFu;
+    const uint32_t b = (hostOrder >> 16) & 0xFFu;
+    return (a == 10u) || (a == 192u && b == 168u) || (a == 172u && b >= 16u && b <= 31u);
+}
+
+// Prueba la ruta UDP hacia un destino de referencia sin emitir tráfico y devuelve la IPv4 local elegida por Windows.
+std::string ProbeRouteLocalIpv4(const char* targetIpv4) {
     SOCKET s = CreateNonInheritableSocket(SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) return L"";
+    if (s == INVALID_SOCKET) return {};
 
     sockaddr_in remote{};
     remote.sin_family = AF_INET;
     remote.sin_port = htons(53);
-    InetPtonW(AF_INET, L"8.8.8.8", &remote.sin_addr);
-    connect(s, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote));
-
-    sockaddr_in local{};
-    int localLen = sizeof(local);
-    std::wstring ipStr;
-    if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &localLen) == 0) {
-        wchar_t buf[INET_ADDRSTRLEN]{};
-        if (InetNtopW(AF_INET, &local.sin_addr, buf, INET_ADDRSTRLEN) != nullptr &&
-            (ntohl(local.sin_addr.s_addr) >> 24) != 127u) {
-            ipStr = buf;
+    std::string ipStr;
+    if (InetPtonA(AF_INET, targetIpv4, &remote.sin_addr) == 1 &&
+        connect(s, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) == 0) {
+        sockaddr_in local{};
+        int localLen = sizeof(local);
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &localLen) == 0) {
+            const uint32_t hostOrder = ntohl(local.sin_addr.s_addr);
+            if (IsUsableLanIpv4HostOrder(hostOrder)) {
+                char buf[INET_ADDRSTRLEN]{};
+                if (InetNtopA(AF_INET, &local.sin_addr, buf, INET_ADDRSTRLEN) != nullptr) {
+                    ipStr = buf;
+                }
+            }
         }
     }
     closesocket(s);
     return ipStr;
 }
 
-// Obtiene el nombre del equipo Windows en ASCII seguro para la respuesta de discovery UDP v2.
+// Consulta la IP LAN/Wi-Fi local sin enviar paquetes externos para mostrarla al usuario.
+std::wstring DetectLocalLanIp() {
+    const std::string ip = StreamIngest::BestLocalIpv4();
+    if (ip.empty()) return L"";
+    return std::wstring(ip.begin(), ip.end());
+}
+
+// Sanitiza un nombre de equipo Windows al subconjunto ASCII seguro [A-Za-z0-9._ -] de 1..32 caracteres.
+std::string SanitizePcDisplayName(const std::string& raw) {
+    std::string out;
+    out.reserve(32u);
+    for (char ch : raw) {
+        const bool ok =
+            (ch >= 'A' && ch <= 'Z') ||
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '_' || ch == ' ' || ch == '-';
+        if (ok) {
+            out.push_back(ch);
+        }
+        if (out.size() >= 32u) break;
+    }
+    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (out.empty()) return "ZeroCam-PC";
+    return out;
+}
+
+// Obtiene el nombre del equipo Windows en ASCII seguro para discovery UDP v2 y emparejamiento QR.
 std::string GetLocalPcHostName() {
     char nameBuf[MAX_COMPUTERNAME_LENGTH + 1]{};
     DWORD sz = MAX_COMPUTERNAME_LENGTH + 1;
     if (!GetComputerNameA(nameBuf, &sz) || sz == 0) {
         return "ZeroCam-PC";
     }
-    std::string out(nameBuf, sz);
-    for (char& ch : out) {
-        if (ch == '|' || ch == '\r' || ch == '\n' || static_cast<unsigned char>(ch) < 0x20u || static_cast<unsigned char>(ch) >= 0x7Fu) {
-            ch = '-';
-        }
-    }
-    return out;
+    return SanitizePcDisplayName(std::string(nameBuf, sz));
 }
 
 // Parsea una solicitud "ZCAM_DISCOVER_V2|NONCE=<16..32 hex>" validando estrictamente el nonce.
@@ -296,6 +335,70 @@ std::string StreamIngest::HostFingerprintHex() {
     if (!EnsureHostIdentity()) return {};
     std::lock_guard<std::mutex> lock(identityMutex_);
     return hostIdentity_.FingerprintHex();
+}
+
+std::string StreamIngest::HostPublicKeyHex() {
+    if (!EnsureHostIdentity()) return {};
+    uint8_t pubSec1[kWirePubKeySec1Bytes]{};
+    {
+        std::lock_guard<std::mutex> lock(identityMutex_);
+        if (!hostIdentity_.ExportPublicSec1(pubSec1)) {
+            return {};
+        }
+    }
+    std::string hex = crypto::BytesToHexUpper(pubSec1, sizeof(pubSec1));
+    SecureZeroMemory(pubSec1, sizeof(pubSec1));
+    return hex;
+}
+
+std::string StreamIngest::HostDisplayName() {
+    return GetLocalPcHostName();
+}
+
+std::string StreamIngest::BestLocalIpv4() {
+    WSADATA wsa{};
+    const bool wsaReady = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    if (!wsaReady) return {};
+    const auto wsaGuard = MakeScopeExit([]() { WSACleanup(); });
+
+    // 1. Ruta activa principal hacia Internet o subredes LAN privadas típicas.
+    static constexpr const char* kProbeTargets[] = { "8.8.8.8", "192.168.1.1", "10.0.0.1", "172.16.0.1" };
+    for (const char* target : kProbeTargets) {
+        std::string ip = ProbeRouteLocalIpv4(target);
+        if (!ip.empty()) return ip;
+    }
+
+    // 2. Respaldo por resolución local del hostname (prefiriendo RFC 1918).
+    char hostBuf[256]{};
+    if (gethostname(hostBuf, sizeof(hostBuf) - 1) == 0) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (getaddrinfo(hostBuf, nullptr, &hints, &res) == 0 && res) {
+            std::string fallbackPublic;
+            std::string chosenPrivate;
+            for (const addrinfo* p = res; p != nullptr; p = p->ai_next) {
+                if (p->ai_family != AF_INET || !p->ai_addr) continue;
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(p->ai_addr);
+                const uint32_t hostOrder = ntohl(sin->sin_addr.s_addr);
+                if (!IsUsableLanIpv4HostOrder(hostOrder)) continue;
+                char buf[INET_ADDRSTRLEN]{};
+                if (InetNtopA(AF_INET, &sin->sin_addr, buf, INET_ADDRSTRLEN) == nullptr) continue;
+                if (IsPrivateRfc1918HostOrder(hostOrder)) {
+                    chosenPrivate = buf;
+                    break;
+                }
+                if (fallbackPublic.empty()) {
+                    fallbackPublic = buf;
+                }
+            }
+            freeaddrinfo(res);
+            if (!chosenPrivate.empty()) return chosenPrivate;
+            if (!fallbackPublic.empty()) return fallbackPublic;
+        }
+    }
+    return {};
 }
 
 bool StreamIngest::IsPeerRateLimited(uint32_t peerIpKey) {

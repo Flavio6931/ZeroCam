@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "AdbBridge.h"
+#include "QrPairingDialog.h"
 #include "resource.h"
 #include "../shared/ZeroCamGuids.h"
 #include "../shared/ZeroCamProtocol.h"
@@ -123,7 +124,7 @@ bool MainWindow::Create(HINSTANCE hInstance) {
     hwnd_ = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"ZeroCam v1.3.5 — Cámara Virtual Zero-Copy",
+        L"ZeroCam v1.4.0 — Cámara Virtual Zero-Copy",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 960, 680,
         nullptr, nullptr, hInstance_, this);
@@ -179,6 +180,9 @@ bool MainWindow::Create(HINSTANCE hInstance) {
         } else {
             outStatus = L"Operación de cámara en curso...";
         }
+    };
+    drawerCb.onShowQrRequested = [this](std::wstring& outStatus) {
+        ShowQrPairingDialog(outStatus);
     };
     drawerCb.onCloseRequested = [this]() {
         ToggleSettingsDrawer();
@@ -962,6 +966,89 @@ void MainWindow::ToggleEffectsDrawer() {
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     LayoutControls(rc.right - rc.left, rc.bottom - rc.top);
+}
+
+void MainWindow::ShowQrPairingDialog(std::wstring& outStatus) {
+    std::string pin = WideToUtf8(cfg_.wifiPin);
+    if (pin.empty()) {
+        pin = ingest_.GetWifiPin();
+    }
+    auto wipePin = [&]() noexcept {
+        if (!pin.empty()) {
+            SecureZeroMemory(pin.data(), pin.size());
+            pin.clear();
+        }
+    };
+
+    bool pinSixDigits = (pin.size() == 6u);
+    for (char c : pin) {
+        if (c < '0' || c > '9') {
+            pinSixDigits = false;
+            break;
+        }
+    }
+    if (!pinSixDigits) {
+        wipePin();
+        outStatus = L"El PIN Wi-Fi debe ser de 6 dígitos para generar QR.";
+        lastActionMsg_ = outStatus;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        MessageBoxW(
+            hwnd_,
+            L"Para vincular por Código QR, el PIN Wi-Fi debe contener exactamente 6 dígitos numéricos (ejemplo: 482910).\n\nActualiza el PIN en Ajustes e inténtalo de nuevo.",
+            L"ZeroCam — Código QR Wi-Fi",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    const std::string localIp = StreamIngest::BestLocalIpv4();
+    if (localIp.empty()) {
+        wipePin();
+        outStatus = L"Sin IP Wi-Fi/LAN activa para generar QR.";
+        lastActionMsg_ = outStatus;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        MessageBoxW(
+            hwnd_,
+            L"No se detectó una dirección IP local Wi-Fi o LAN activa en este PC.\n\nConecta el PC a tu red local e inténtalo nuevamente.",
+            L"ZeroCam — Código QR Wi-Fi",
+            MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    QrPairingInfo info;
+    info.ipv4 = localIp;
+    info.port = cameraRunning_ ? ingest_.BoundPort() : cfg_.internalPort;
+    if (info.port == 0u) info.port = kDefaultStreamPort;
+    info.pin = pin;
+    wipePin();
+    info.pubKeyHex = ingest_.HostPublicKeyHex();
+    info.fpDisplay = ingest_.HostFingerprintDisplay();
+    info.hostName = StreamIngest::HostDisplayName();
+
+    if (info.pubKeyHex.empty()) {
+        info.Wipe();
+        outStatus = L"No se pudo cargar la identidad criptográfica del PC.";
+        lastActionMsg_ = outStatus;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        MessageBoxW(
+            hwnd_,
+            L"No se pudo leer la clave pública ECDSA P-256 de este equipo.\n\nReinicia ZeroCam e inténtalo de nuevo.",
+            L"ZeroCam — Código QR Wi-Fi",
+            MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if (!QrPairingDialog::ShowModal(hwnd_, hInstance_, dpiScale_, info)) {
+        info.Wipe();
+        outStatus = L"No se pudo generar el Código QR de vinculación.";
+        lastActionMsg_ = outStatus;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    info.Wipe();
+    outStatus = L"QR Wi-Fi listo (" + Utf8ToWide(localIp) + L":" + std::to_wstring(info.port) + L").";
+    lastActionMsg_ = outStatus;
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::AdjustPreviewZoom(short wheelDelta) {

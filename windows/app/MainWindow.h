@@ -49,6 +49,7 @@ private:
     void SetWifiMode(bool wifi);
     void ToggleSettingsDrawer();
     void ToggleEffectsDrawer();
+    void ShowQrPairingDialog(std::wstring& outStatus);
     void AdjustPreviewZoom(short wheelDelta);
     void ResetPreviewZoom();
     void ApplyConfigToIngest(bool pushIfConnected, bool portChanged);

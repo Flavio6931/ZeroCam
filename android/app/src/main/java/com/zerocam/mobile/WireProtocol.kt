@@ -1,5 +1,6 @@
 package com.zerocam.mobile
 
+import java.math.BigInteger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -50,6 +51,18 @@ data class DiscoveredHost(
 )
 
 /**
+ * Datos de emparejamiento Wi-Fi ZeroCam v2 extraídos y validados desde un código QR generado por ZeroCam PC.
+ */
+data class QrPairingPayload(
+    val ip: String,
+    val port: Int,
+    val pin: String,
+    val fingerprintHex: String,
+    val publicKeyHex: String,
+    val name: String
+)
+
+/**
  * Definición del protocolo binario cifrado ZeroCam Wire v2 compatible byte a byte con el receptor Windows.
  */
 object WireProtocol {
@@ -86,6 +99,11 @@ object WireProtocol {
     const val DISCOVERY_PORT: Int = 5001
     const val DISCOVERY_MAGIC_V2: String = "ZCAM_DISCOVER_V2"
     const val DISCOVERY_HOST_V2: String = "ZCAM_HOST_V2"
+    const val QR_PAIRING_PREFIX: String = "ZCAM2|"
+
+    private val P256_P = BigInteger("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF", 16)
+    private val P256_A = BigInteger("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC", 16)
+    private val P256_B = BigInteger("5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B", 16)
 
     /**
      * Empaqueta las banderas de keyframe, config SPS/PPS y rotación horaria (0, 90, 180, 270).
@@ -318,4 +336,110 @@ object WireProtocol {
             requiredFpHex = requiredFpHex,
             requiredPubHex = requiredPubHex
         )?.let { it.ip to it.port }
+
+    /**
+     * Parsea y valida estrictamente un payload QR de emparejamiento ZeroCam v2:
+     * `ZCAM2|IP=<ipv4>|P=<port>|PIN=<6digits>|PUB=<130_HEX_UPPER>|N=<pc_name>`.
+     * Verifica IPv4 unicast válida, puerto 1..65535, PIN de 6 dígitos y punto real en la curva NIST P-256.
+     */
+    fun parseQrPairingPayload(raw: String): QrPairingPayload? {
+        if (!raw.startsWith(QR_PAIRING_PREFIX) || raw.length > 512) return null
+
+        val parts = raw.split('|')
+        if (parts.size < 5 || parts[0] != "ZCAM2") return null
+
+        val fields = HashMap<String, String>(parts.size)
+        for (i in 1 until parts.size) {
+            val part = parts[i]
+            val eq = part.indexOf('=')
+            if (eq <= 0) return null
+            val key = part.substring(0, eq)
+            val value = part.substring(eq + 1)
+            if (fields.put(key, value) != null) return null
+        }
+
+        val ip = fields["IP"] ?: return null
+        if (!isValidPairingIpv4(ip)) return null
+
+        val portStr = fields["P"] ?: return null
+        if (portStr.isEmpty() || portStr.length > 5 || !portStr.all { it in '0'..'9' }) return null
+        val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+
+        val pin = fields["PIN"] ?: return null
+        if (pin.length != 6 || !pin.all { it in '0'..'9' }) return null
+
+        val pubRaw = fields["PUB"] ?: return null
+        val expectedPubHexLen = WireCrypto.PUBKEY_SEC1_BYTES * 2
+        if (pubRaw.length != expectedPubHexLen ||
+            !pubRaw.all { it in '0'..'9' || it in 'A'..'F' || it in 'a'..'f' }
+        ) {
+            return null
+        }
+        val pubHex = pubRaw.uppercase()
+        val pubBytes = WireCrypto.hexToBytes(pubHex) ?: return null
+        if (!isValidP256Sec1Point(pubBytes)) return null
+
+        val fingerprintHex = WireCrypto.computeFingerprintHex(pubBytes)
+        val sanitizedName = fields["N"]
+            .orEmpty()
+            .filter { it.code in 0x20..0x7E && it != '|' }
+            .trim()
+            .take(32)
+            .ifEmpty { ip }
+
+        return QrPairingPayload(
+            ip = ip,
+            port = port,
+            pin = pin,
+            fingerprintHex = fingerprintHex,
+            publicKeyHex = pubHex,
+            name = sanitizedName
+        )
+    }
+
+    /**
+     * Verifica que la cadena sea una dirección IPv4 unicast en formato decimal estándar
+     * rechazando loopback (127.*), sin especificar (0.*), link-local (169.254.*) y multicast/broadcast (>=224.*).
+     */
+    private fun isValidPairingIpv4(ip: String): Boolean {
+        val octets = ip.split('.')
+        if (octets.size != 4) return false
+        val nums = IntArray(4)
+        for (i in 0 until 4) {
+            val s = octets[i]
+            if (s.isEmpty() || s.length > 3 || !s.all { it in '0'..'9' }) return false
+            if (s.length > 1 && s[0] == '0') return false
+            val v = s.toIntOrNull() ?: return false
+            if (v !in 0..255) return false
+            nums[i] = v
+        }
+        val o0 = nums[0]
+        val o1 = nums[1]
+        if (o0 == 0 || o0 == 127 || o0 >= 224) return false
+        if (o0 == 169 && o1 == 254) return false
+        return true
+    }
+
+    /**
+     * Valida que los 65 bytes SEC1 sin comprimir (0x04||X||Y) correspondan a un punto real sobre NIST P-256
+     * y puedan decodificarse mediante JCA [WireCrypto.decodeSec1PublicKey].
+     */
+    private fun isValidP256Sec1Point(pubBytes: ByteArray): Boolean {
+        if (pubBytes.size != WireCrypto.PUBKEY_SEC1_BYTES || pubBytes[0] != 0x04.toByte()) return false
+        val x = BigInteger(1, pubBytes.copyOfRange(1, 33))
+        val y = BigInteger(1, pubBytes.copyOfRange(33, 65))
+        if (x >= P256_P || y >= P256_P) return false
+
+        val lhs = y.multiply(y).mod(P256_P)
+        val x3 = x.modPow(BigInteger.valueOf(3), P256_P)
+        val rhs = x3.add(P256_A.multiply(x)).add(P256_B).mod(P256_P)
+        if (lhs != rhs) return false
+
+        return try {
+            WireCrypto.decodeSec1PublicKey(pubBytes)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 }

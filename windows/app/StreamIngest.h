@@ -93,6 +93,12 @@ public:
     std::wstring HostFingerprintDisplay();
     // Devuelve la huella criptográfica FP en 16 hex mayúsculas.
     std::string HostFingerprintHex();
+    // Devuelve la clave pública ECDSA P-256 SEC1 sin comprimir del PC en 130 hex mayúsculas (inicia con "04").
+    std::string HostPublicKeyHex();
+    // Devuelve el nombre ASCII sanitizado del PC (1..32 chars [A-Za-z0-9._ -], respaldo "ZeroCam-PC").
+    static std::string HostDisplayName();
+    // Detecta la IPv4 LAN/Wi-Fi local activa de este PC (excluye 127.*, 0.*, 169.254.*, multicast/broadcast).
+    static std::string BestLocalIpv4();
     // Envía un comando JSON de control cifrado hacia la app móvil conectada por ZeroCam Wire v2.
     bool SendControlJson(const std::string& json);
     // Devuelve métricas actuales del pipeline sin bloquear la decodificación.

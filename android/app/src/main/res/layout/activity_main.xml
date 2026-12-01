@@ -140,6 +140,19 @@
                     android:text="No necesitas configurar IP ni puerto; en Wi-Fi busca tu PC automáticamente."
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnPairQr"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:stateListAnimator="@null"
+                    android:text="Vincular con QR"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
             </LinearLayout>
 
             <!-- Card: Perfil de video tocable -->

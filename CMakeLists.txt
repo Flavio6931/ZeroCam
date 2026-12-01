@@ -132,6 +132,7 @@ target_link_libraries(ZeroCamDShowTest PRIVATE
 
 # Fuentes compartidas del motor de decodificación, red, criptografía Wire v2, GPU y cámara virtual
 set(ZEROCAM_ENGINE_SOURCES
+    windows/shared/QrCode.cpp
     windows/shared/WireCrypto.cpp
     windows/app/VideoEffects.cpp
     windows/app/PersonSegmenter.cpp
@@ -150,6 +151,7 @@ add_executable(ZeroCam WIN32
     ${ZEROCAM_ENGINE_SOURCES}
     windows/app/AppConfig.cpp
     windows/app/UiTheme.cpp
+    windows/app/QrPairingDialog.cpp
     windows/app/SettingsDrawer.cpp
     windows/app/EffectsDrawer.cpp
     windows/app/MainWindow.cpp

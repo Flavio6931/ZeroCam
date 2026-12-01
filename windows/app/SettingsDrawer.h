@@ -16,6 +16,7 @@ struct SettingsDrawerCallbacks {
     std::function<void(const AppConfig& newCfg, bool portChanged)> onConfigApplied;
     std::function<void(bool enabled)> onPreviewSwitchChanged;
     std::function<void(std::wstring& outStatus)> onReconnectUsb;
+    std::function<void(std::wstring& outStatus)> onShowQrRequested;
     std::function<void()> onCloseRequested;
 };
 
@@ -82,6 +83,7 @@ private:
     Gdiplus::RectF rcPinBox_{};
     Gdiplus::RectF rcPinBadge_{};
     Gdiplus::RectF rcFpRow_{};
+    Gdiplus::RectF rcBtnQr_{};
     Gdiplus::RectF rcBtnUsb_{};
 
     // Rectángulos auxiliares para texto y divisores.

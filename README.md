@@ -2,7 +2,7 @@
   <img src="docs/banner.png" alt="ZeroCam — Cámara Virtual Hardware Zero-Copy para Windows y Android" width="100%" />
 </p>
 
-# ZeroCam `v1.3.5`
+# ZeroCam `v1.4.0`
 
 Cámara virtual de ultra baja latencia y código limpio para **Windows 10 / Windows 11 x64** y **Android 8.0+**, con pipeline de video H.264 acelerado por hardware **Zero-Copy** de extremo a extremo y transporte autenticado/cifrado **`ZeroCam Wire v2`**.
 
@@ -42,6 +42,7 @@ flowchart LR
 - **Experiencia 1-Clic desde PC y Prioridad Cable USB ↔ Wi-Fi:**
   - Al pulsar **Iniciar Cámara**, monta automáticamente el túnel `adb reverse`, despierta la app móvil y prioriza **Cable USB** (`127.0.0.1`).
   - Si desconectas el cable USB en medio de una llamada, salta automáticamente a **Wi-Fi cifrado** (si el PC tiene huella `FP` confiable y PIN configurado) y vuelve solo a **Cable USB** (`prefer_usb`) al reconectar.
+- **Vinculación Wi-Fi Instantánea por Código QR:** muestra un Código QR desde **Ajustes → Red y Seguridad → Mostrar QR Wi-Fi** en Windows (codificador ISO/IEC 18004 puro C++20 con limpieza segura `SecureZeroMemory`) y escanéalo desde **Vincular con QR** en Android (`Camera2` + ZXing puro sin Play Services) para fijar la clave pública ECDSA P-256, huella `FP`, IP, puerto y PIN cifrado en un solo paso.
 - **UI Fluida y Vista Previa Bajo Demanda:** arranque/parada de cámara virtual en hilo trabajador MTA dedicado sin bloquear la ventana Win32; al minimizar a bandeja o activar modo eco (`0.0% GPU 3D`), el renderizador de vista previa se detiene sin cortar OBS/Zoom/Discord.
 - **Retrato IA + Bokeh Óptico GPU y Control Remoto de Cámara:** segmentación RVM MobileNetV3 FP16 vía WinML DirectML (cargada directo desde recurso en memoria RAM) combinada con bokeh de disco óptico Vogel, ajustes de brillo/contraste/saturación/calidez, prioridad de rostro, clic/tap-to-focus, zoom por rueda, exposición (EV) y linterna.
 - **Cierre Limpio de Recursos:** al cerrar `ZeroCam.exe` se detiene únicamente el daemon `adb.exe` embebido mediante `Job Object` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) y limpieza por ruta exacta, sin tocar otros ADB instalados en el sistema.
@@ -117,7 +118,7 @@ gradle testDebugUnitTest assembleRelease --no-daemon
 
 ### 3. Empaquetado completo (Windows + Android + Instalador)
 ```powershell
-.\scripts\package_release.ps1 -Version "1.3.5"
+.\scripts\package_release.ps1 -Version "1.4.0"
 ```
 Genera los artefactos finales dentro de `dist/` (excluidos del control de versiones).
 

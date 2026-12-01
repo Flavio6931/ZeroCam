@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvProfileSubtitle: TextView
     private lateinit var swPowerSave: SwitchCompat
     private lateinit var swTorch: SwitchCompat
+    private lateinit var btnPairQr: Button
     private lateinit var btnStartStream: Button
     private lateinit var tvHomeStatus: TextView
 
@@ -104,6 +105,51 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvHomeStatus.text = "Permiso de cámara requerido para transmitir."
         }
+    }
+
+    private val qrPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val hasCam = grants[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasCam) {
+            qrScannerLauncher.launch(Intent(this, QrScannerActivity::class.java))
+        } else {
+            tvHomeStatus.text = "Permiso de cámara requerido para escanear el código QR."
+        }
+    }
+
+    private val qrScannerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val raw = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_RAW).orEmpty()
+        val payload = WireProtocol.parseQrPairingPayload(raw)
+        if (payload == null) {
+            tvHomeStatus.text = "Código QR inválido o no pertenece a ZeroCam."
+            return@registerForActivityResult
+        }
+
+        manualStopPaused = false
+        securityAbortPaused = false
+        lastAutoProbeMs = System.currentTimeMillis() + 2500L
+        lastKnownWifiPin = payload.pin
+
+        val updated = AppPrefs.load(this).copy(
+            wifiMode = true,
+            manualHost = payload.ip,
+            internalPort = payload.port,
+            wifiPin = payload.pin,
+            trustedHostFp = payload.fingerprintHex,
+            trustedHostPub = payload.publicKeyHex,
+            trustedHostName = payload.name
+        )
+        AppPrefs.save(this, updated)
+        AppPrefs.saveTrustedHost(this, payload.fingerprintHex, payload.publicKeyHex, payload.name)
+        settings = AppPrefs.load(this)
+        syncHomeControlsFromSettings()
+        tvHomeStatus.text = "Vinculado con ${payload.name} (${payload.ip}) • Conectando..."
+        startStreamService()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -191,6 +237,7 @@ class MainActivity : AppCompatActivity() {
         tvProfileSubtitle = findViewById(R.id.tvProfileSubtitle)
         swPowerSave = findViewById(R.id.swPowerSave)
         swTorch = findViewById(R.id.swTorch)
+        btnPairQr = findViewById(R.id.btnPairQr)
         btnStartStream = findViewById(R.id.btnStartStream)
         tvHomeStatus = findViewById(R.id.tvHomeStatus)
 
@@ -249,6 +296,13 @@ class MainActivity : AppCompatActivity() {
         swTorch.setOnCheckedChangeListener { _, isChecked ->
             if (settings.torchEnabled == isChecked) return@setOnCheckedChangeListener
             setTorchState(isChecked)
+        }
+
+        btnPairQr.setOnClickListener {
+            if (ZeroCamService.currentStatus.running) return@setOnClickListener
+            manualStopPaused = false
+            securityAbortPaused = false
+            ensurePermissionsAndOpenQrScanner()
         }
 
         btnStartStream.setOnClickListener {
@@ -384,7 +438,12 @@ class MainActivity : AppCompatActivity() {
         } else if (settings.manualHost.isNotEmpty()) {
             dotAutoDetect.setBackgroundResource(R.drawable.dot_success)
             tvAutoHint.setTextColor(Color.parseColor("#22C55E"))
-            tvAutoHint.text = "Wi-Fi listo (IP manual: ${settings.manualHost})"
+            val hostDisp = if (settings.trustedHostName.isNotEmpty()) {
+                "${settings.trustedHostName} (${settings.manualHost})"
+            } else {
+                "IP manual: ${settings.manualHost}"
+            }
+            tvAutoHint.text = "Wi-Fi listo ($hostDisp)"
         } else {
             dotAutoDetect.setBackgroundResource(R.drawable.dot_muted)
             tvAutoHint.setTextColor(Color.parseColor("#9AA4B2"))
@@ -440,6 +499,22 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {
             discoveryInFlight.set(false)
+        }
+    }
+
+    private fun ensurePermissionsAndOpenQrScanner() {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isEmpty()) {
+            qrScannerLauncher.launch(Intent(this, QrScannerActivity::class.java))
+        } else {
+            qrPermLauncher.launch(needed.toTypedArray())
         }
     }
 
